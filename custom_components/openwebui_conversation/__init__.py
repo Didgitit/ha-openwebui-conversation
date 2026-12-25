@@ -16,13 +16,17 @@ from .const import (
     CONF_API_KEY,
     CONF_TIMEOUT,
     CONF_VERIFY_SSL,
+    CONF_HEADERS,
     DEFAULT_TIMEOUT,
     DEFAULT_VERIFY_SSL,
 )
 from .coordinator import OpenWebUIDataUpdateCoordinator
 from .exceptions import ApiClientError, ApiCommError, ApiJsonError, ApiTimeoutError
 
-PLATFORMS = (Platform.CONVERSATION,)
+PLATFORMS = (
+    Platform.CONVERSATION,
+    getattr(Platform, "AI_TASK", "ai_task"),
+)
 
 
 # https://developers.home-assistant.io/docs/config_entries_index/#setting-up-an-entry
@@ -34,6 +38,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         timeout=entry.options.get(CONF_TIMEOUT, DEFAULT_TIMEOUT),
         session=async_get_clientsession(hass),
         verify_ssl=entry.options.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL),
+        extra_headers=entry.data.get(CONF_HEADERS),
     )
 
     coordinator = OpenWebUIDataUpdateCoordinator(hass, client)

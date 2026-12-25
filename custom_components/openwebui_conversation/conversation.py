@@ -38,6 +38,7 @@ from .const import (
     CONF_STRIP_MARKDOWN,
     CONF_VERIFY_SSL,
     CONF_KEEP_CHAT_HISTORY,
+    CONF_HEADERS,
     DEFAULT_TIMEOUT,
     DEFAULT_MODEL,
     DEFAULT_TOOL_IDS,
@@ -79,6 +80,7 @@ class OpenWebUIAgent(conversation.ConversationEntity):
             timeout=entry.options.get(CONF_TIMEOUT, DEFAULT_TIMEOUT),
             session=async_get_clientsession(hass),
             verify_ssl=entry.options.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL),
+            extra_headers=entry.data.get(CONF_HEADERS),
         )
         self.history: dict[str, list[Message]] = {}
         self.lang = entry.options.get(CONF_LANGUAGE_CODE, DEFAULT_LANGUAGE_CODE).strip()
@@ -184,7 +186,9 @@ class OpenWebUIAgent(conversation.ConversationEntity):
                 intent_response = intent.IntentResponse(language=user_input.language)
                 intent_response.async_set_speech(response_data)
                 conversation_result = conversation.ConversationResult(
-                    response=intent_response, conversation_id=conversation_id
+                    response=intent_response,
+                    conversation_id=conversation_id,
+                    continue_conversation=response_data.strip().endswith("?"),
                 )
 
         return conversation_result

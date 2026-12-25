@@ -1,12 +1,34 @@
 """OpenWebUI API Client."""
 from __future__ import annotations
 import asyncio
+import json as json_lib
 import socket
 import uuid
 import time
 import aiohttp
 import async_timeout
+from .const import (
+    LOGGER,
+    TASKS_ENDPOINT_V1,
+    TASKS_ENDPOINT_LEGACY,
+)
 from .exceptions import ApiClientError, ApiCommError, ApiJsonError, ApiTimeoutError
+
+
+def _headers_to_dict(headers: list[dict[str, str]] | None) -> dict[str, str]:
+    """Convert a list of name/value header dicts to a dict, dropping empty names."""
+    result: dict[str, str] = {}
+    if not headers:
+        return result
+    for header in headers:
+        if not isinstance(header, dict):
+            continue
+        name = str(header.get("name", "") or "").strip()
+        if not name:
+            continue
+        result[name] = str(header.get("value", "") or "")
+    return result
+
 
 class OpenWebUIApiClient:
     """OpenWebUI API Client."""
@@ -18,6 +40,7 @@ class OpenWebUIApiClient:
         timeout: int,
         verify_ssl: bool,
         session: aiohttp.ClientSession,
+        extra_headers: list[dict[str, str]] | None = None,
     ) -> None:
         """Sample API Client."""
         self._base_url = base_url.rstrip("/")
@@ -25,11 +48,13 @@ class OpenWebUIApiClient:
         self.timeout = timeout
         self._verify_ssl = verify_ssl
         self._session = session
+        self._extra_headers = _headers_to_dict(extra_headers)
 
     def _auth_headers(self) -> dict:
         """Return standard auth headers."""
         return {
             "Content-type": "application/json; charset=UTF-8",
+            "Accept": "application/json",
             "Authorization": f"Bearer {self._api_key}",
         }
 
@@ -159,14 +184,36 @@ class OpenWebUIApiClient:
         chat_id: str,
         poll_interval: float = 2.0,
     ) -> None:
-        """Poll until OWUI finishes all tasks for this chat."""
+        """Poll until OWUI finishes all tasks for this chat.
+
+        Tries the current OWUI v1 endpoint first; on a communication error
+        (e.g. 404 after an OWUI rename), falls back to the legacy endpoint
+        and logs a warning so the drift stays visible in the HA logs.
+        """
         deadline = asyncio.get_event_loop().time() + self.timeout
+        warned_fallback = False
         while asyncio.get_event_loop().time() < deadline:
-            result = await self._api_wrapper(
-                method="get",
-                url=f"{self._base_url}/api/tasks/chat/{chat_id}",
-                headers=self._auth_headers(),
-            )
+            try:
+                result = await self._api_wrapper(
+                    method="get",
+                    url=f"{self._base_url}{TASKS_ENDPOINT_V1.format(chat_id=chat_id)}",
+                    headers=self._auth_headers(),
+                )
+            except ApiCommError:
+                if not warned_fallback:
+                    LOGGER.warning(
+                        "OpenWebUI tasks endpoint %s failed; falling back to legacy "
+                        "%s. The integration keeps working, but update it once "
+                        "OpenWebUI removes the legacy endpoint.",
+                        TASKS_ENDPOINT_V1,
+                        TASKS_ENDPOINT_LEGACY,
+                    )
+                    warned_fallback = True
+                result = await self._api_wrapper(
+                    method="get",
+                    url=f"{self._base_url}{TASKS_ENDPOINT_LEGACY.format(chat_id=chat_id)}",
+                    headers=self._auth_headers(),
+                )
             task_ids = result.get("task_ids", [])
             if not task_ids:
                 return
@@ -205,12 +252,15 @@ class OpenWebUIApiClient:
         decode_json: bool = True,
     ) -> any:
         """Get information from the API."""
+        request_headers = dict(self._extra_headers)
+        if headers:
+            request_headers.update(headers)
         try:
             async with async_timeout.timeout(self.timeout):
                 response = await self._session.request(
                     method=method,
                     url=url,
-                    headers=headers,
+                    headers=request_headers,
                     json=data,
                     verify_ssl=self._verify_ssl,
                 )
@@ -230,6 +280,25 @@ class OpenWebUIApiClient:
                         f"HTTP {response.status} from {url}: {error_text[:500] if error_text else 'no body'}"
                     )
                 if decode_json:
+                    content_type = response.headers.get("Content-Type", "")
+                    if "text/event-stream" in content_type:
+                        chunks = []
+                        raw_text = await response.text()
+                        for line in raw_text.splitlines():
+                            line = line.strip()
+                            if not line.startswith("data:") or line == "data: [DONE]":
+                                continue
+                            try:
+                                event = json_lib.loads(line[5:].strip())
+                                choices = event.get("choices") or []
+                                if choices:
+                                    delta = choices[0].get("delta") or choices[0].get("message") or {}
+                                    piece = delta.get("content")
+                                    if piece:
+                                        chunks.append(piece)
+                            except Exception:
+                                continue
+                        return {"choices": [{"message": {"content": "".join(chunks)}}]}
                     return await response.json()
                 return await response.text()
         except ApiJsonError as e:
