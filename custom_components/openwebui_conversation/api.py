@@ -49,6 +49,11 @@ class OpenWebUIApiClient:
         self._verify_ssl = verify_ssl
         self._session = session
         self._extra_headers = _headers_to_dict(extra_headers)
+        # Tasks-status endpoints that have proven unavailable on this OWUI
+        # build. Cached so we stop probing them on every poll cycle; cleared
+        # by reloading the integration (e.g. after an OWUI upgrade).
+        self._dead_tasks_endpoints: set[str] = set()
+        self._warned_chat_record_fallback = False
 
     def _auth_headers(self) -> dict:
         """Return standard auth headers."""
@@ -179,18 +184,17 @@ class OpenWebUIApiClient:
             headers=self._auth_headers(),
         )
 
-    async def _fetch_task_ids(
-        self,
-        chat_id: str,
-        warned: set[str],
-    ) -> dict | None:
+    async def _fetch_task_ids(self, chat_id: str) -> dict | None:
         """Try the tasks-status endpoints, newest first.
 
-        Returns the parsed response, or None if no endpoint answered with
-        JSON (e.g. OWUI moved/removed the route and serves the SPA HTML
-        fallback instead). Each failed endpoint logs one warning.
+        Returns the parsed response, or None if no endpoint is usable.
+        Endpoints that fail once are cached as dead and skipped until the
+        integration is reloaded; each one logs a single warning when it is
+        first marked dead.
         """
         for endpoint in (TASKS_ENDPOINT_V1, TASKS_ENDPOINT_LEGACY):
+            if endpoint in self._dead_tasks_endpoints:
+                continue
             try:
                 return await self._api_wrapper(
                     method="get",
@@ -198,22 +202,20 @@ class OpenWebUIApiClient:
                     headers=self._auth_headers(),
                 )
             except ApiCommError:
-                if endpoint not in warned:
-                    LOGGER.warning(
-                        "OpenWebUI tasks endpoint %s is unavailable; trying "
-                        "fallbacks. The integration keeps working, but this "
-                        "means your OWUI version has moved or removed this "
-                        "route and the integration should be updated.",
-                        endpoint,
-                    )
-                    warned.add(endpoint)
+                self._dead_tasks_endpoints.add(endpoint)
+                LOGGER.warning(
+                    "OpenWebUI tasks endpoint %s is unavailable; skipping it "
+                    "until the integration is reloaded. The integration "
+                    "keeps working via fallbacks, but your OWUI version has "
+                    "moved or removed this route.",
+                    endpoint,
+                )
         return None
 
     async def _poll_chat_done(
         self,
         chat_id: str,
         assistant_msg_id: str,
-        warned: set[str],
     ) -> bool:
         """Poll the chat record itself until the assistant message is done.
 
@@ -221,14 +223,13 @@ class OpenWebUIApiClient:
         message in the chat history gets done: true once OWUI has finished
         all tool calls and generation. Returns True when done.
         """
-        if "chat_record" not in warned:
+        if not self._warned_chat_record_fallback:
             LOGGER.warning(
-                "OpenWebUI tasks endpoints are unavailable; falling back to "
-                "polling the chat record (%s) for the assistant message's "
-                "'done' flag.",
+                "OpenWebUI tasks endpoints are unavailable; using the chat "
+                "record (%s) for completion detection from now on.",
                 f"/api/v1/chats/{chat_id}",
             )
-            warned.add("chat_record")
+            self._warned_chat_record_fallback = True
         chat = await self._api_wrapper(
             method="get",
             url=f"{self._base_url}/api/v1/chats/{chat_id}",
@@ -255,16 +256,18 @@ class OpenWebUIApiClient:
         2. Legacy tasks-status endpoint under /api (older OWUI).
         3. Poll the chat record until the assistant message has done: true
            (documented and stable across OWUI versions).
+
+        Unavailable endpoints are cached per client, so the dead probes
+        only cost time on the first query after a reload.
         """
         deadline = asyncio.get_event_loop().time() + self.timeout
-        warned: set[str] = set()
         while asyncio.get_event_loop().time() < deadline:
-            result = await self._fetch_task_ids(chat_id, warned)
+            result = await self._fetch_task_ids(chat_id)
             if result is not None:
                 task_ids = result.get("task_ids", [])
                 if not task_ids:
                     return
-            elif await self._poll_chat_done(chat_id, assistant_msg_id, warned):
+            elif await self._poll_chat_done(chat_id, assistant_msg_id):
                 return
             await asyncio.sleep(poll_interval)
         raise ApiTimeoutError(f"chat {chat_id} did not finish within timeout")
