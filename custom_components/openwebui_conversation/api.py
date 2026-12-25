@@ -356,7 +356,10 @@ class OpenWebUIApiClient:
                         return {"choices": [{"message": {"content": "".join(chunks)}}]}
                     return await response.json()
                 return await response.text()
-        except ApiJsonError as e:
+        except ApiClientError as e:
+            # Our own exceptions (including those raised above, e.g. the
+            # HTML-instead-of-JSON check) must pass through untouched, or
+            # the endpoint fallback chain in async_poll_tasks breaks.
             raise e
         except asyncio.TimeoutError as e:
             raise ApiTimeoutError("timeout while talking to the server") from e

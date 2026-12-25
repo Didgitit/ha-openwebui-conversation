@@ -17,5 +17,5 @@
     "markdown-it-py==4.2.0",
     "mdit-plain==1.0.1"
   ],
-  "version": "1.4.1"
+  "version": "1.4.2"
 }

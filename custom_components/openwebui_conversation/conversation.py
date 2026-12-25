@@ -154,11 +154,11 @@ class OpenWebUIAgent(conversation.ConversationEntity):
                     response=intent_response, conversation_id=conversation_id
                 )
             except HomeAssistantError as err:
-                LOGGER.error("Something went wrong: %s", err)
+                LOGGER.exception("Something went wrong: %s", err)
                 intent_response = intent.IntentResponse(language=user_input.language)
                 intent_response.async_set_error(
                     intent.IntentResponseErrorCode.UNKNOWN,
-                    "Something went wrong, please check the logs for more information.",
+                    f"Something went wrong, {err}",
                 )
                 conversation_result = conversation.ConversationResult(
                     response=intent_response, conversation_id=conversation_id
