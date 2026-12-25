@@ -179,43 +179,92 @@ class OpenWebUIApiClient:
             headers=self._auth_headers(),
         )
 
-    async def async_poll_tasks(
+    async def _fetch_task_ids(
         self,
         chat_id: str,
-        poll_interval: float = 2.0,
-    ) -> None:
-        """Poll until OWUI finishes all tasks for this chat.
+        warned: set[str],
+    ) -> dict | None:
+        """Try the tasks-status endpoints, newest first.
 
-        Tries the current OWUI v1 endpoint first; on a communication error
-        (e.g. 404 after an OWUI rename), falls back to the legacy endpoint
-        and logs a warning so the drift stays visible in the HA logs.
+        Returns the parsed response, or None if no endpoint answered with
+        JSON (e.g. OWUI moved/removed the route and serves the SPA HTML
+        fallback instead). Each failed endpoint logs one warning.
         """
-        deadline = asyncio.get_event_loop().time() + self.timeout
-        warned_fallback = False
-        while asyncio.get_event_loop().time() < deadline:
+        for endpoint in (TASKS_ENDPOINT_V1, TASKS_ENDPOINT_LEGACY):
             try:
-                result = await self._api_wrapper(
+                return await self._api_wrapper(
                     method="get",
-                    url=f"{self._base_url}{TASKS_ENDPOINT_V1.format(chat_id=chat_id)}",
+                    url=f"{self._base_url}{endpoint.format(chat_id=chat_id)}",
                     headers=self._auth_headers(),
                 )
             except ApiCommError:
-                if not warned_fallback:
+                if endpoint not in warned:
                     LOGGER.warning(
-                        "OpenWebUI tasks endpoint %s failed; falling back to legacy "
-                        "%s. The integration keeps working, but update it once "
-                        "OpenWebUI removes the legacy endpoint.",
-                        TASKS_ENDPOINT_V1,
-                        TASKS_ENDPOINT_LEGACY,
+                        "OpenWebUI tasks endpoint %s is unavailable; trying "
+                        "fallbacks. The integration keeps working, but this "
+                        "means your OWUI version has moved or removed this "
+                        "route and the integration should be updated.",
+                        endpoint,
                     )
-                    warned_fallback = True
-                result = await self._api_wrapper(
-                    method="get",
-                    url=f"{self._base_url}{TASKS_ENDPOINT_LEGACY.format(chat_id=chat_id)}",
-                    headers=self._auth_headers(),
-                )
-            task_ids = result.get("task_ids", [])
-            if not task_ids:
+                    warned.add(endpoint)
+        return None
+
+    async def _poll_chat_done(
+        self,
+        chat_id: str,
+        assistant_msg_id: str,
+        warned: set[str],
+    ) -> bool:
+        """Poll the chat record itself until the assistant message is done.
+
+        This is the documented, stable completion check: the assistant
+        message in the chat history gets done: true once OWUI has finished
+        all tool calls and generation. Returns True when done.
+        """
+        if "chat_record" not in warned:
+            LOGGER.warning(
+                "OpenWebUI tasks endpoints are unavailable; falling back to "
+                "polling the chat record (%s) for the assistant message's "
+                "'done' flag.",
+                f"/api/v1/chats/{chat_id}",
+            )
+            warned.add("chat_record")
+        chat = await self._api_wrapper(
+            method="get",
+            url=f"{self._base_url}/api/v1/chats/{chat_id}",
+            headers=self._auth_headers(),
+        )
+        message = chat["chat"]["history"]["messages"].get(assistant_msg_id, {})
+        if message.get("error"):
+            raise ApiCommError(
+                f"OpenWebUI reported an error for chat {chat_id}: "
+                f"{message.get('error')}"
+            )
+        return bool(message.get("done"))
+
+    async def async_poll_tasks(
+        self,
+        chat_id: str,
+        assistant_msg_id: str,
+        poll_interval: float = 2.0,
+    ) -> None:
+        """Wait until OWUI finishes all work for this chat.
+
+        Strategy, most reliable first:
+        1. Tasks-status endpoint under /api/v1 (current OWUI).
+        2. Legacy tasks-status endpoint under /api (older OWUI).
+        3. Poll the chat record until the assistant message has done: true
+           (documented and stable across OWUI versions).
+        """
+        deadline = asyncio.get_event_loop().time() + self.timeout
+        warned: set[str] = set()
+        while asyncio.get_event_loop().time() < deadline:
+            result = await self._fetch_task_ids(chat_id, warned)
+            if result is not None:
+                task_ids = result.get("task_ids", [])
+                if not task_ids:
+                    return
+            elif await self._poll_chat_done(chat_id, assistant_msg_id, warned):
                 return
             await asyncio.sleep(poll_interval)
         raise ApiTimeoutError(f"chat {chat_id} did not finish within timeout")
@@ -281,6 +330,12 @@ class OpenWebUIApiClient:
                     )
                 if decode_json:
                     content_type = response.headers.get("Content-Type", "")
+                    if "text/html" in content_type:
+                        raise ApiCommError(
+                            f"OpenWebUI returned HTML instead of JSON for {url}; "
+                            "this usually means the API route does not exist "
+                            "in this OWUI version"
+                        )
                     if "text/event-stream" in content_type:
                         chunks = []
                         raw_text = await response.text()

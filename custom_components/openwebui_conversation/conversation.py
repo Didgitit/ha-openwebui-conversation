@@ -250,8 +250,8 @@ class OpenWebUIAgent(conversation.ConversationEntity):
             )
             LOGGER.debug("Fired completion for chat %s, polling for result", chat_id)
 
-            # Step 3: Poll until OWUI finishes all tool calls
-            await self.client.async_poll_tasks(chat_id)
+            # Step 3: Wait until OWUI finishes all tool calls
+            await self.client.async_poll_tasks(chat_id, assistant_msg_id)
             LOGGER.debug("Tasks complete for chat %s, reading result", chat_id)
 
             # Step 4: Read the finished response

@@ -39,8 +39,8 @@ DEFAULT_VERIFY_SSL = True
 DEFAULT_KEEP_CHAT_HISTORY = False
 DEFAULT_HEADERS: list = []
 
-# Preferred (current OWUI) and legacy tasks-status endpoints. If the preferred
-# endpoint fails, we fall back to the legacy one and log a warning so the
-# drift is visible in the HA logs.
+# Tasks-status endpoints, newest first. If neither answers with JSON, the
+# client falls back to polling the chat record for the assistant message's
+# 'done' flag, which is documented and stable across OWUI versions.
 TASKS_ENDPOINT_V1 = "/api/v1/tasks/chat/{chat_id}"
 TASKS_ENDPOINT_LEGACY = "/api/tasks/chat/{chat_id}"
